@@ -167,6 +167,7 @@ function dateTimestamp(value: string, endOfDay = false) {
 }
 
 function exclusiveEndDate(value: string) {
+  if (value === "9999-12-31") throw new Error("end_date must be no later than 9999-12-30 because X until: uses the following UTC date.");
   return timestampDate(dateTimestamp(value) + 86_400);
 }
 
