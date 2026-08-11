@@ -1,0 +1,8 @@
+services:
+  x-post-mcp:
+    build: .
+    container_name: x-post-mcp
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8790:8790"
