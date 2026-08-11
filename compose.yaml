@@ -1,0 +1,14 @@
+services:
+  fxtwitter-gateway:
+    build: ./apps/fxtwitter-gateway
+    env_file: ./apps/fxtwitter-gateway/.env
+    ports:
+      - "127.0.0.1:8789:8789"
+
+  x-post-mcp:
+    build: ./apps/x-post-mcp
+    env_file: ./apps/x-post-mcp/.env
+    depends_on:
+      - fxtwitter-gateway
+    ports:
+      - "127.0.0.1:8790:8790"
