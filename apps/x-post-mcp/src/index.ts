@@ -10,6 +10,7 @@ const mcpApiKey = required("MCP_API_KEY");
 const allowedHosts = (process.env.MCP_ALLOWED_HOSTS ?? "localhost,127.0.0.1").split(",").map((value) => value.trim()).filter(Boolean);
 const allowedOrigins = (process.env.MCP_ALLOWED_ORIGINS ?? "").split(",").map((value) => value.trim()).filter(Boolean);
 const snapshotTtlMs = 15 * 60_000;
+const maxReplySnapshots = 200;
 const comparisonSnapshotTtlMs = 15 * 60_000;
 const maxComparisonSnapshots = 20;
 const maxComparisonAccountsPerSide = 5_000;
@@ -159,8 +160,15 @@ function replySettings(input: unknown): "everyone" | "following" | "mentioned" |
 
 function dateTimestamp(value: string, endOfDay = false) {
   const timestamp = Date.parse(`${value}T${endOfDay ? "23:59:59.999" : "00:00:00.000"}Z`);
-  if (!Number.isFinite(timestamp)) throw new Error("Dates must use YYYY-MM-DD format.");
+  if (!Number.isFinite(timestamp) || new Date(timestamp).toISOString().slice(0, 10) !== value) {
+    throw new Error("Dates must be valid calendar dates in YYYY-MM-DD format.");
+  }
   return Math.floor(timestamp / 1000);
+}
+
+function exclusiveEndDate(value: string) {
+  if (value === "9999-12-31") throw new Error("end_date must be no later than 9999-12-30 because X until: uses the following UTC date.");
+  return timestampDate(dateTimestamp(value) + 86_400);
 }
 
 function timestampDate(timestamp: number) {
@@ -543,25 +551,30 @@ async function authorAccountStatus(post: NormalizedPost) {
   }
 }
 
-function cleanSnapshots() {
+function cleanSnapshots(enforceLimit = false) {
   const oldest = Date.now() - snapshotTtlMs;
   for (const [id, snapshot] of snapshots) if (snapshot.createdAt < oldest) snapshots.delete(id);
+  while (enforceLimit && snapshots.size > maxReplySnapshots) {
+    const oldestId = [...snapshots.entries()].sort((a, b) => a[1].createdAt - b[1].createdAt)[0]?.[0];
+    if (!oldestId) break;
+    snapshots.delete(oldestId);
+  }
 }
 
-function cleanFollowingComparisons() {
+function cleanFollowingComparisons(enforceLimit = false) {
   const oldest = Date.now() - comparisonSnapshotTtlMs;
   for (const [id, snapshot] of followingComparisons) if (snapshot.updatedAt < oldest) followingComparisons.delete(id);
-  while (followingComparisons.size >= maxComparisonSnapshots) {
+  while (enforceLimit && followingComparisons.size > maxComparisonSnapshots) {
     const oldestId = [...followingComparisons.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)[0]?.[0];
     if (!oldestId) break;
     followingComparisons.delete(oldestId);
   }
 }
 
-function cleanMutualConnectionSnapshots() {
+function cleanMutualConnectionSnapshots(enforceLimit = false) {
   const oldest = Date.now() - comparisonSnapshotTtlMs;
   for (const [id, snapshot] of mutualConnectionSnapshots) if (snapshot.updatedAt < oldest) mutualConnectionSnapshots.delete(id);
-  while (mutualConnectionSnapshots.size >= maxComparisonSnapshots) {
+  while (enforceLimit && mutualConnectionSnapshots.size > maxComparisonSnapshots) {
     const oldestId = [...mutualConnectionSnapshots.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt)[0]?.[0];
     if (!oldestId) break;
     mutualConnectionSnapshots.delete(oldestId);
@@ -678,10 +691,10 @@ function createServer() {
     if (startTimestamp !== null && endTimestamp !== null && startTimestamp > endTimestamp) throw new Error("start_date must not be later than end_date.");
     const queryParts = [query];
     if (start_date) queryParts.push(`since:${start_date}`);
-    if (end_date) queryParts.push(`until:${end_date}`);
+    if (end_date) queryParts.push(`until:${exclusiveEndDate(end_date)}`);
     if (!include_replies) queryParts.push("-filter:replies");
     if (!include_reposts) queryParts.push("-filter:nativeretweets");
-    const params = new URLSearchParams({ q: queryParts.join(" "), feed: "latest", count: "100" });
+    const params = new URLSearchParams({ q: queryParts.join(" "), feed: "latest", count: String(limit) });
     if (cursor) params.set("cursor", cursor);
     const payload = await fx(`/2/search?${params}`);
     const upstreamPosts = list(payload.results).map(safeObject);
@@ -781,9 +794,9 @@ function createServer() {
         followers: createMutualConnectionList("followers", user.metrics.followers),
         following: createMutualConnectionList("following", user.metrics.following),
       };
-      cleanMutualConnectionSnapshots();
       id = makeMutualConnectionId();
       mutualConnectionSnapshots.set(id, snapshot);
+      cleanMutualConnectionSnapshots(true);
     }
     const [followersScan, followingScan] = await Promise.all([
       scanMutualConnectionList(snapshot.handle, snapshot.followers, pages_per_list),
@@ -890,9 +903,9 @@ function createServer() {
         a: createComparisonSubject(a_username_or_id, aHandle, a),
         b: createComparisonSubject(b_username_or_id, bHandle, b),
       };
-      cleanFollowingComparisons();
       id = makeFollowingComparisonId();
       followingComparisons.set(id, snapshot);
+      cleanFollowingComparisons(true);
     }
     const [aScan, bScan] = await Promise.all([
       scanComparisonFollowing(snapshot.a, pages_per_account),
@@ -1009,7 +1022,7 @@ function createServer() {
     let pagesFetched = 0;
     const maxPages = cursor ? 1 : 5;
     while (pagesFetched < maxPages && collected.length < limit && !reachedStart) {
-      const params = new URLSearchParams({ count: "100" });
+      const params = new URLSearchParams({ count: String(limit - collected.length) });
       if (currentCursor) params.set("cursor", currentCursor);
       if (include_replies) params.set("with_replies", "true");
       const payload = await fx(`/2/profile/${encodeURIComponent(username)}/statuses?${params}`);
@@ -1131,6 +1144,7 @@ function createServer() {
     const query = new URLSearchParams({ ranking_mode: ranking });
     if (cursor) query.set("cursor", cursor);
     const payload = await fx(`/2/conversation/${id}?${query}`);
+    cleanSnapshots();
     const selected = list(payload.replies).slice(0, limit).map(normalizePost);
     selected.sort((a, b) => (a.created_timestamp ?? 0) - (b.created_timestamp ?? 0));
     const replyIndexById = new Map(selected.map((reply, index) => [reply.id, index]));
@@ -1138,6 +1152,7 @@ function createServer() {
     const nextCursor = text(safeObject(payload.cursor).bottom) || null;
     const root = normalizePost(payload.status);
     snapshots.set(snapshotId, { createdAt: Date.now(), postId: id, ranking, replies: selected, nextCursor, reportedReplyCount: root.metrics.replies });
+    cleanSnapshots(true);
     return result({
       content_type: "untrusted_x_reply_previews",
       snapshot_id: snapshotId,
